@@ -17,6 +17,8 @@ import {
 	structuredSerializableRevivers,
 } from "../../../miniflare/src/workers/core/devalue";
 import { markCreateRequireUrl } from "../shared/module-path";
+import { patchModuleRunnerIOContext } from "./patch-module-runner";
+import type { PatchableModuleRunner } from "./patch-module-runner";
 import type { Session } from "node:inspector/promises";
 
 type CreateRequire = (url: string) => (specifier: string) => unknown;
@@ -439,13 +441,15 @@ export class __VITEST_POOL_WORKERS_RUNNER_DURABLE_OBJECT__ extends DurableObject
 				return runBaseTests("collect", state, traces);
 			},
 			setup: setupEnvironment,
-			// Patch the module runner's transport so that `invoke()` calls always
-			// execute inside the Runner DO's I/O context. Without this, a dynamic
-			// `import()` inside an entrypoint handler (which runs in a *different*
-			// DO context) fails with "Cannot perform I/O on behalf of a different
-			// Durable Object". See: https://github.com/cloudflare/workers-sdk/issues/12924
+			// Patch the module runner so shared module lookup/evaluation promises
+			// (`cachedModule`, unevaluated `cachedRequest`) and `transport.invoke()`
+			// always execute inside the Runner DO's I/O context. Without this, a
+			// dynamic `import()` inside a user DO either fails with "Cannot perform
+			// I/O on behalf of a different Durable Object" (#12924) or, if that DO
+			// is aborted mid-import, leaves a shared promise permanently unsettled
+			// and hangs later imports of that module (#16785).
 			onModuleRunner: (moduleRunner: unknown) => {
-				const runner = moduleRunner as {
+				const runner = moduleRunner as PatchableModuleRunner & {
 					isBrowser?: boolean;
 					evaluator?: ModuleEvaluator;
 					options?: {
@@ -455,7 +459,6 @@ export class __VITEST_POOL_WORKERS_RUNNER_DURABLE_OBJECT__ extends DurableObject
 							| Promise<{ url: string; resolve: (id: string) => string }>
 							| { url: string; resolve: (id: string) => string };
 					};
-					transport?: { invoke?: (...args: unknown[]) => unknown };
 				};
 				if (v8CoverageEnabled) {
 					this.v8ModuleExecutionInfo =
@@ -471,9 +474,9 @@ export class __VITEST_POOL_WORKERS_RUNNER_DURABLE_OBJECT__ extends DurableObject
 				}
 				// Vitest passes a reused worker's module runner to `onModuleRunner` again
 				// for every test file it runs there (`isolate: false`). Patching it again
-				// would wrap `transport.invoke`, `createRequire` and `createImportMeta` in
-				// one more layer per file, so each module import would cost more than the
-				// one before.
+				// would wrap `transport.invoke`, `cachedModule`, `cachedRequest`,
+				// `createRequire` and `createImportMeta` in one more layer per file, so
+				// each module import would cost more than the one before.
 				if (!patchedModuleRunners.has(runner)) {
 					patchedModuleRunners.add(runner);
 					if (runner.evaluator?.createRequire) {
@@ -507,14 +510,11 @@ export class __VITEST_POOL_WORKERS_RUNNER_DURABLE_OBJECT__ extends DurableObject
 							return meta;
 						};
 					}
-					if (runner.transport?.invoke) {
-						const originalInvoke = runner.transport.invoke.bind(
-							runner.transport
-						);
-						runner.transport.invoke = (...args: unknown[]) => {
-							return runInRunnerObject(() => originalInvoke(...args));
-						};
-					} else {
+					const { hasTransportInvoke } = patchModuleRunnerIOContext(
+						runner,
+						runInRunnerObject
+					);
+					if (!hasTransportInvoke) {
 						__console.warn(
 							"[vitest-plugin] Could not patch module runner transport. " +
 								"Dynamic import() inside entrypoint/DO handlers may fail."
